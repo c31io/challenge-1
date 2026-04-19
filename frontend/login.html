@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Log In</title>
+  <link rel="stylesheet" href="css/main.css">
+  <script src="js/api.js" defer></script>
+  <script src="js/auth.js" defer></script>
+  <script src="js/passkey.js" defer></script>
+</head>
+<body>
+  <div class="container">
+    <div class="card" style="max-width: 480px; margin: 40px auto;">
+      <h2>Log In</h2>
+      <div class="tabs">
+        <button class="tab active" id="tabPassword" type="button">Password</button>
+        <button class="tab" id="tabPasskey" type="button">Passkey</button>
+      </div>
+
+      <!-- Password Login -->
+      <form id="passwordForm">
+        <div class="form-group">
+          <label for="email">Email</label>
+          <input type="email" id="email" name="email" autocomplete="username" required placeholder="you@example.com">
+        </div>
+        <div class="form-group">
+          <label for="password">Password</label>
+          <input type="password" id="password" name="password" autocomplete="current-password" required placeholder="Password">
+        </div>
+        <button class="btn" type="submit">Continue</button>
+        <p style="margin-top: 12px;"><a href="index.html">Back to home</a></p>
+      </form>
+
+      <!-- OTP Step -->
+      <form id="otpForm" class="hidden">
+        <p style="color: var(--muted);">Enter the 6-digit code from your authenticator app.</p>
+        <div class="form-group">
+          <label for="otpCode">Authentication Code</label>
+          <input
+            type="text"
+            id="otpCode"
+            name="otpCode"
+            autocomplete="one-time-code"
+            inputmode="numeric"
+            maxlength="6"
+            pattern="[0-9]{6}"
+            required
+            placeholder="000000"
+          >
+        </div>
+        <button class="btn" type="submit">Verify & Log In</button>
+      </form>
+
+      <!-- Passkey Login -->
+      <div id="passkeySection" class="hidden">
+        <div class="form-group">
+          <label for="pkEmail">Email</label>
+          <input type="email" id="pkEmail" name="pkEmail" autocomplete="username" required placeholder="you@example.com">
+        </div>
+        <button class="btn" type="button" id="btnPasskey">Sign in with Passkey</button>
+        <p style="margin-top: 12px;"><a href="index.html">Back to home</a></p>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    document.addEventListener('DOMContentLoaded', function() {
+      requireGuest();
+      const params = new URLSearchParams(location.search);
+      const presetRole = params.get("role");
+
+    let mfaToken = null;
+
+    const tabPassword = document.getElementById("tabPassword");
+    const tabPasskey = document.getElementById("tabPasskey");
+    const passwordForm = document.getElementById("passwordForm");
+    const otpForm = document.getElementById("otpForm");
+    const passkeySection = document.getElementById("passkeySection");
+
+    function showPassword() {
+      tabPassword.classList.add("active");
+      tabPasskey.classList.remove("active");
+      passwordForm.classList.remove("hidden");
+      otpForm.classList.add("hidden");
+      passkeySection.classList.add("hidden");
+    }
+    function showPasskey() {
+      tabPasskey.classList.add("active");
+      tabPassword.classList.remove("active");
+      passwordForm.classList.add("hidden");
+      otpForm.classList.add("hidden");
+      passkeySection.classList.remove("hidden");
+    }
+
+    tabPassword.addEventListener("click", showPassword);
+    tabPasskey.addEventListener("click", showPasskey);
+
+    passwordForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const email = document.getElementById("email").value.trim();
+      const password = document.getElementById("password").value;
+      try {
+        const res = await api("/api/login/password", {
+          method: "POST",
+          body: JSON.stringify({ email, password }),
+        });
+        if (res.mfa_required && res.mfa_token) {
+          mfaToken = res.mfa_token;
+          passwordForm.classList.add("hidden");
+          otpForm.classList.remove("hidden");
+          setTimeout(() => document.getElementById("otpCode").focus(), 50);
+        } else if (res.access_token) {
+          localStorage.setItem("access_token", res.access_token);
+          localStorage.setItem("refresh_token", res.refresh_token);
+          location.href = "app.html";
+        }
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    otpForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const code = document.getElementById("otpCode").value.trim();
+      try {
+        const res = await api("/api/login/otp", {
+          method: "POST",
+          body: JSON.stringify({ mfa_token: mfaToken, code }),
+        });
+        localStorage.setItem("access_token", res.access_token);
+        localStorage.setItem("refresh_token", res.refresh_token);
+        location.href = "app.html";
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    document.getElementById("btnPasskey").addEventListener("click", async () => {
+      const email = document.getElementById("pkEmail").value.trim();
+      if (!email) {
+        showToast("Please enter your email");
+        return;
+      }
+      try {
+        const begin = await api("/api/login/passkey/begin", {
+          method: "POST",
+          body: JSON.stringify({ email }),
+        });
+        const options = preformatGetAssertReq(begin.options.publicKey);
+        const cred = await navigator.credentials.get({ publicKey: options });
+        const response = publicKeyCredentialToJSON(cred);
+        const finish = await api("/api/login/passkey/finish", {
+          method: "POST",
+          body: JSON.stringify({ challenge_id: begin.challenge_id, response }),
+        });
+        localStorage.setItem("access_token", finish.access_token);
+        localStorage.setItem("refresh_token", finish.refresh_token);
+        location.href = "app.html";
+      } catch (err) {
+        showToast(err.message || "Passkey authentication failed");
+      }
+    });
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Sign Up</title>
+  <link rel="stylesheet" href="css/main.css">
+  <script src="js/api.js" defer></script>
+  <script src="js/auth.js" defer></script>
+</head>
+<body>
+  <div class="container">
+    <div class="card" style="max-width: 480px; margin: 40px auto;">
+      <h2>Sign Up</h2>
+      <form id="signupForm">
+        <div class="form-group">
+          <label for="role">Role</label>
+          <select id="role" name="role" required>
+            <option value="member">Member</option>
+            <option value="community_staff">Community Staff</option>
+            <option value="platform_staff">Platform Staff</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label for="email">Email</label>
+          <input type="email" id="email" name="email" autocomplete="username" required placeholder="you@example.com">
+        </div>
+        <div class="form-group">
+          <label for="password">Password</label>
+          <input type="password" id="password" name="password" autocomplete="new-password" required minlength="6" placeholder="At least 6 characters">
+        </div>
+        <div class="form-group">
+          <label for="confirmPassword">Confirm Password</label>
+          <input type="password" id="confirmPassword" name="confirmPassword" autocomplete="new-password" required placeholder="Repeat password">
+        </div>
+        <div class="form-group">
+          <label>
+            <input type="checkbox" id="enableTotp" checked>
+            Enable TOTP (required for password-based signup)
+          </label>
+        </div>
+        <button class="btn" type="submit">Create Account</button>
+        <p style="margin-top: 12px;"><a href="index.html">Back to home</a></p>
+      </form>
+
+      <div id="totpSection" class="hidden" style="margin-top: 20px; text-align:center;">
+        <p>Scan this QR code with your authenticator app:</p>
+        <div class="qr-wrap" id="qrWrap"></div>
+        <p style="font-size: 12px; color: var(--muted); word-break: break-all;" id="totpUri"></p>
+        <p style="margin-top: 12px;"><a class="btn" href="login.html">Go to Login</a></p>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    document.addEventListener('DOMContentLoaded', function() {
+      requireGuest();
+      const params = new URLSearchParams(location.search);
+      const presetRole = params.get("role");
+      if (presetRole) document.getElementById("role").value = presetRole;
+
+      document.getElementById("signupForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const role = document.getElementById("role").value;
+      const email = document.getElementById("email").value.trim();
+      const password = document.getElementById("password").value;
+      const confirm = document.getElementById("confirmPassword").value;
+      const enableTotp = document.getElementById("enableTotp").checked;
+
+      if (password !== confirm) {
+        showToast("Passwords do not match");
+        return;
+      }
+      if (!enableTotp) {
+        showToast("TOTP is required for password-based signup.");
+        return;
+      }
+
+      try {
+        const res = await api("/api/signup", {
+          method: "POST",
+          body: JSON.stringify({ role, email, password, enable_totp: enableTotp }),
+        });
+        showToast("Account created!", "success");
+        if (res.totp_qr_base64) {
+          document.getElementById("signupForm").classList.add("hidden");
+          const sec = document.getElementById("totpSection");
+          sec.classList.remove("hidden");
+          document.getElementById("qrWrap").innerHTML = `<img src="data:image/svg+xml;base64,${res.totp_qr_base64}" alt="TOTP QR Code">`;
+          document.getElementById("totpUri").textContent = res.totp_uri || "";
+        } else {
+          location.href = "login.html?role=" + encodeURIComponent(role);
+        }
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+    });
+  </script>
+</body>
+</html>

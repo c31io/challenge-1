@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Challenge 1 — Multi-Subject Auth</title>
+  <link rel="stylesheet" href="css/main.css">
+  <script src="js/api.js" defer></script>
+  <script src="js/auth.js" defer></script>
+</head>
+<body>
+  <div class="container">
+    <div class="card" style="text-align:center; margin-top: 40px;">
+      <h1>Multi-Subject Auth & Echo</h1>
+      <p style="color: var(--muted);">Choose your portal to sign in or create an account.</p>
+      <div class="role-grid">
+        <div class="role-card">
+          <h3>Member</h3>
+          <p style="color: var(--muted);">For community members</p>
+          <a class="btn" href="login.html?role=member">Log In</a>
+          <a class="btn secondary" href="signup.html?role=member" style="margin-left: 8px;">Sign Up</a>
+        </div>
+        <div class="role-card">
+          <h3>Community Staff</h3>
+          <p style="color: var(--muted);">For community operators</p>
+          <a class="btn" href="login.html?role=community_staff">Log In</a>
+          <a class="btn secondary" href="signup.html?role=community_staff" style="margin-left: 8px;">Sign Up</a>
+        </div>
+        <div class="role-card">
+          <h3>Platform Staff</h3>
+          <p style="color: var(--muted);">For platform operators</p>
+          <a class="btn" href="login.html?role=platform_staff">Log In</a>
+          <a class="btn secondary" href="signup.html?role=platform_staff" style="margin-left: 8px;">Sign Up</a>
+        </div>
+      </div>
+    </div>
+  </div>
+  <script>
+    document.addEventListener('DOMContentLoaded', function() {
+      requireGuest();
+    });
+  </script>
+</body>
+</html>

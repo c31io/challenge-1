@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Account Settings</title>
+  <link rel="stylesheet" href="css/main.css">
+  <script src="js/api.js" defer></script>
+  <script src="js/auth.js" defer></script>
+  <script src="js/passkey.js" defer></script>
+</head>
+<body>
+  <div class="container">
+    <div class="card" style="max-width: 720px; margin: 40px auto;">
+      <div style="display:flex; align-items:center; justify-content:space-between;">
+        <h2>Account Settings</h2>
+        <div>
+          <a class="btn secondary" href="app.html">Back to App</a>
+          <button class="btn danger" onclick="logout()" style="margin-left: 8px;">Log Out</button>
+        </div>
+      </div>
+
+      <section style="margin-top: 24px;">
+        <h3>Two-Factor Authentication</h3>
+
+        <div id="totpBlock" style="margin-top: 12px;">
+          <p id="totpStatus" style="color: var(--muted);">Loading…</p>
+          <button class="btn" id="btnEnableTotp" style="margin-top: 8px;">Enable TOTP</button>
+          <button class="btn danger" id="btnDisableTotp" style="margin-top: 8px; display:none;">Disable TOTP</button>
+        </div>
+
+        <div id="totpSetup" class="hidden" style="margin-top: 16px; text-align:center;">
+          <p>Scan this QR code with your authenticator app, then enter the code below.</p>
+          <div class="qr-wrap" id="qrWrap"></div>
+          <p style="font-size: 12px; color: var(--muted); word-break: break-all;" id="totpUri"></p>
+          <div class="form-group" style="max-width: 240px; margin: 12px auto 0;">
+            <input
+              type="text"
+              id="setupOtpCode"
+              autocomplete="one-time-code"
+              inputmode="numeric"
+              maxlength="6"
+              pattern="[0-9]{6}"
+              placeholder="000000"
+            >
+          </div>
+          <button class="btn" id="btnVerifyTotp">Verify & Enable</button>
+        </div>
+
+        <div style="margin-top: 20px;">
+          <h4>Passkeys</h4>
+          <ul class="list" id="passkeyList">
+            <li style="color: var(--muted);">No passkeys registered.</li>
+          </ul>
+          <button class="btn" id="btnAddPasskey" style="margin-top: 8px;">Register Passkey</button>
+        </div>
+      </section>
+
+      <section style="margin-top: 32px; border-top: 1px solid #334155; padding-top: 24px;">
+        <h3 style="color: var(--danger);">Danger Zone</h3>
+        <button class="btn danger" id="btnDeleteAccount">Delete Account</button>
+      </section>
+    </div>
+  </div>
+
+  <script>
+    document.addEventListener('DOMContentLoaded', function() {
+      requireAuth();
+
+      let currentTotpEnabled = false;
+    let passkeys = [];
+
+    async function loadStatus() {
+      // We don't have a dedicated /me endpoint; infer from settings actions or decode JWT
+      // For simplicity, try enable-totp (it fails if already enabled) to probe state.
+      // A cleaner way: we can track state after actions. On page load, attempt to enable and catch.
+      try {
+        await api("/api/account/2fa/enable-totp", { method: "POST" });
+        // Not enabled -> show setup UI ready
+        currentTotpEnabled = false;
+        updateTotpUI();
+      } catch (err) {
+        if (err.message && err.message.includes("already enabled")) {
+          currentTotpEnabled = true;
+        } else if (err.status === 400) {
+          // Likely already enabled or other issue
+          currentTotpEnabled = true;
+        } else {
+          currentTotpEnabled = false;
+        }
+        updateTotpUI();
+      }
+    }
+
+    function updateTotpUI() {
+      document.getElementById("totpStatus").textContent = currentTotpEnabled ? "TOTP is enabled." : "TOTP is not enabled.";
+      document.getElementById("btnEnableTotp").style.display = currentTotpEnabled ? "none" : "inline-flex";
+      document.getElementById("btnDisableTotp").style.display = currentTotpEnabled ? "inline-flex" : "none";
+    }
+
+    document.getElementById("btnEnableTotp").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/account/2fa/enable-totp", { method: "POST" });
+        document.getElementById("totpSetup").classList.remove("hidden");
+        document.getElementById("qrWrap").innerHTML = `<img src="data:image/svg+xml;base64,${res.qr_base64}" alt="TOTP QR Code">`;
+        document.getElementById("totpUri").textContent = res.uri || "";
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    document.getElementById("btnVerifyTotp").addEventListener("click", async () => {
+      const code = document.getElementById("setupOtpCode").value.trim();
+      try {
+        await api("/api/account/2fa/verify-totp", {
+          method: "POST",
+          body: JSON.stringify({ code }),
+        });
+        showToast("TOTP enabled", "success");
+        currentTotpEnabled = true;
+        document.getElementById("totpSetup").classList.add("hidden");
+        updateTotpUI();
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    document.getElementById("btnDisableTotp").addEventListener("click", async () => {
+      if (!confirm("Disable TOTP? Make sure you have another factor.")) return;
+      try {
+        await api("/api/account/2fa/disable-totp", { method: "POST" });
+        showToast("TOTP disabled", "success");
+        currentTotpEnabled = false;
+        updateTotpUI();
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    // Passkeys
+    async function loadPasskeys() {
+      try {
+        const res = await api("/api/account/passkeys", { method: "GET" });
+        passkeys = res.passkeys || [];
+        const list = document.getElementById("passkeyList");
+        if (passkeys.length === 0) {
+          list.innerHTML = '<li style="color: var(--muted);">No passkeys registered.</li>';
+        } else {
+          list.innerHTML = passkeys.map(pk => `
+            <li style="display:flex; align-items:center; justify-content:space-between; gap:12px;">
+              <code style="font-size:12px; word-break:break-all;">${pk.credential_id}</code>
+              <button class="btn danger" style="padding:4px 10px; font-size:12px;" onclick="removePasskey('${pk.credential_id}')">Remove</button>
+            </li>
+          `).join("");
+        }
+      } catch (err) {
+        console.error("Failed to load passkeys", err);
+      }
+    }
+
+    async function removePasskey(credentialId) {
+      if (!confirm("Remove this passkey?")) return;
+      try {
+        await api("/api/account/2fa/remove-passkey", {
+          method: "POST",
+          body: JSON.stringify({ credential_id: credentialId }),
+        });
+        showToast("Passkey removed", "success");
+        loadPasskeys();
+      } catch (err) {
+        showToast(err.message);
+      }
+    }
+
+    document.getElementById("btnAddPasskey").addEventListener("click", async () => {
+      try {
+        const begin = await api("/api/account/2fa/register-passkey/begin", { method: "POST" });
+        const options = preformatMakeCredReq(begin.options.publicKey);
+        const cred = await navigator.credentials.create({ publicKey: options });
+        const response = publicKeyCredentialToJSON(cred);
+        await api("/api/account/2fa/register-passkey/finish", {
+          method: "POST",
+          body: JSON.stringify({ challenge_id: begin.challenge_id, response }),
+        });
+        showToast("Passkey registered", "success");
+        loadPasskeys();
+      } catch (err) {
+        showToast(err.message || "Passkey registration failed");
+      }
+    });
+
+    document.getElementById("btnDeleteAccount").addEventListener("click", async () => {
+      if (!confirm("Delete your account permanently? This cannot be undone.")) return;
+      try {
+        await api("/api/account", { method: "DELETE" });
+        localStorage.removeItem("access_token");
+        localStorage.removeItem("refresh_token");
+        location.href = "index.html";
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    loadStatus();
+    loadPasskeys();
+    });
+  </script>
+</body>
+</html>

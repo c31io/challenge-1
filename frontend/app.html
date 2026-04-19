@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Echo App</title>
+  <link rel="stylesheet" href="css/main.css">
+  <script src="js/api.js" defer></script>
+  <script src="js/auth.js" defer></script>
+</head>
+<body>
+  <div class="container">
+    <div class="card" style="max-width: 720px; margin: 40px auto;">
+      <div style="display:flex; align-items:center; justify-content:space-between;">
+        <h2>Echo Console</h2>
+        <div>
+          <a class="btn secondary" href="settings.html">Settings</a>
+          <button class="btn danger" onclick="logout()" style="margin-left: 8px;">Log Out</button>
+        </div>
+      </div>
+      <p id="userInfo" style="color: var(--muted);">Loading…</p>
+
+      <div style="margin-top: 20px;">
+        <div class="form-group">
+          <label for="echoText">Text to echo</label>
+          <input type="text" id="echoText" placeholder="Type something…">
+        </div>
+        <button class="btn" id="btnEcho">Echo</button>
+        <div id="echoResult" style="margin-top: 16px; font-size: 18px;"></div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    document.addEventListener('DOMContentLoaded', function() {
+      requireAuth();
+
+      const roleMap = {
+      member: "Member",
+      community_staff: "Community Staff",
+      platform_staff: "Platform Staff",
+    };
+
+    // Decode simple JWT payload to show role/email without extra request
+    function parseJwt(token) {
+      try {
+        return JSON.parse(atob(token.split('.')[1]));
+      } catch {
+        return {};
+      }
+    }
+
+    const token = localStorage.getItem("access_token");
+    const claims = parseJwt(token);
+    const roleText = roleMap[claims.role] || claims.role || "Unknown";
+    document.getElementById("userInfo").textContent = `Signed in as ${claims.sub ? claims.sub + " — " : ""}${roleText}`;
+
+    document.getElementById("btnEcho").addEventListener("click", async () => {
+      const text = document.getElementById("echoText").value;
+      if (!text) return;
+      try {
+        const path = `/api/echo/${claims.role}`;
+        const res = await api(path, {
+          method: "POST",
+          body: JSON.stringify({ text }),
+        });
+        document.getElementById("echoResult").textContent = res.echoed;
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+    });
+  </script>
+</body>
+</html>
