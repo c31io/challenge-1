@@ -1,5 +1,4 @@
 use axum::{extract::State, Json};
-use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 use base64::{Engine as _, engine::general_purpose};
 use uuid::Uuid;
@@ -7,14 +6,14 @@ use webauthn_rs::prelude::*;
 
 use crate::auth::{
     otp::verify_totp,
-    passkey::build_webauthn,
     password::verify_password,
     tokens::{
-        delete_mfa_token, generate_mfa_token, generate_refresh_token, get_mfa_token_subject,
-        issue_access_token, store_mfa_token, store_refresh_token,
+        delete_mfa_token, generate_mfa_token, get_mfa_token_subject,
+        issue_token_pair, store_mfa_token,
     },
 };
-use crate::db::models::{PasskeyCredential, Subject};
+use redis::AsyncCommands;
+use crate::db::{find_passkey_by_credential_id, find_passkeys_by_subject, find_subject_by_email, find_subject_by_id};
 use crate::error::AppError;
 use crate::AppState;
 
@@ -34,13 +33,19 @@ pub async fn login_password(
     State(state): State<AppState>,
     Json(payload): Json<PasswordLoginRequest>,
 ) -> Result<Json<PasswordLoginResponse>, AppError> {
-    let subject: Subject = sqlx::query_as(
-        "SELECT id, role, email, password_hash, totp_secret, created_at FROM subjects WHERE email = $1",
-    )
-    .bind(&payload.email)
-    .fetch_one(&state.db)
-    .await
-    .map_err(|_| AppError::Unauthorized("Invalid credentials".into()))?;
+    let email = payload.email.to_lowercase().trim().to_string();
+
+    let subject = match find_subject_by_email(&state.db, &email).await {
+        Ok(s) => s,
+        Err(_) => {
+            // Constant-time dummy verify to prevent user enumeration
+            let _ = verify_password(
+                &payload.password,
+                "$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHRzb21lc2FsdA$somehashvaluefortimingonly",
+            );
+            return Err(AppError::Unauthorized("Invalid credentials".into()));
+        }
+    };
 
     let hash = subject
         .password_hash
@@ -50,7 +55,6 @@ pub async fn login_password(
         return Err(AppError::Unauthorized("Invalid credentials".into()));
     }
 
-    // If TOTP is configured, require MFA step
     if subject.totp_secret.is_some() {
         let mfa_token = generate_mfa_token();
         let mut redis = state.redis.clone();
@@ -60,15 +64,8 @@ pub async fn login_password(
             mfa_token: Some(mfa_token),
         }))
     } else {
-        // No TOTP configured: immediate tokens (only valid if passkey-only, which shouldn't happen here)
-        let access = issue_access_token(subject.id, subject.role)?;
-        let refresh = generate_refresh_token();
-        let mut redis = state.redis.clone();
-        store_refresh_token(&mut redis, &refresh, subject.id).await?;
-        Ok(Json(PasswordLoginResponse {
-            mfa_required: false,
-            mfa_token: None,
-        }))
+        // No TOTP: this shouldn't happen for password users (signup enforces TOTP)
+        Err(AppError::Unauthorized("TOTP required for password login".into()))
     }
 }
 
@@ -78,27 +75,18 @@ pub struct OtpLoginRequest {
     pub code: String,
 }
 
-#[derive(Serialize)]
-pub struct TokenPairResponse {
-    pub access_token: String,
-    pub refresh_token: String,
-}
-
 pub async fn login_otp(
     State(state): State<AppState>,
     Json(payload): Json<OtpLoginRequest>,
-) -> Result<Json<TokenPairResponse>, AppError> {
+) -> Result<Json<crate::auth::tokens::TokenPairResponse>, AppError> {
     let mut redis = state.redis.clone();
     let subject_id = get_mfa_token_subject(&mut redis, &payload.mfa_token)
         .await?
         .ok_or_else(|| AppError::Unauthorized("Invalid or expired MFA token".into()))?;
 
-    let subject: Subject = sqlx::query_as(
-        "SELECT id, role, email, password_hash, totp_secret, created_at FROM subjects WHERE id = $1",
-    )
-    .bind(subject_id)
-    .fetch_one(&state.db)
-    .await?;
+    let subject = find_subject_by_id(&state.db, subject_id)
+        .await
+        .map_err(|_| AppError::Unauthorized("Invalid MFA token".into()))?;
 
     let secret = subject
         .totp_secret
@@ -111,14 +99,8 @@ pub async fn login_otp(
 
     delete_mfa_token(&mut redis, &payload.mfa_token).await?;
 
-    let access = issue_access_token(subject.id, subject.role)?;
-    let refresh = generate_refresh_token();
-    store_refresh_token(&mut redis, &refresh, subject.id).await?;
-
-    Ok(Json(TokenPairResponse {
-        access_token: access,
-        refresh_token: refresh,
-    }))
+    let tokens = issue_token_pair(&mut redis, subject.id, subject.role).await?;
+    Ok(Json(tokens))
 }
 
 // Passkey login
@@ -137,21 +119,10 @@ pub async fn login_passkey_begin(
     State(state): State<AppState>,
     Json(payload): Json<PasskeyBeginRequest>,
 ) -> Result<Json<PasskeyBeginResponse>, AppError> {
-    let subject: Subject = sqlx::query_as(
-        "SELECT id, role, email, password_hash, totp_secret, created_at FROM subjects WHERE email = $1",
-    )
-    .bind(&payload.email)
-    .fetch_one(&state.db)
-    .await
-    .map_err(|_| AppError::Unauthorized("Invalid credentials".into()))?;
+    let email = payload.email.to_lowercase().trim().to_string();
+    let subject = find_subject_by_email(&state.db, &email).await?;
 
-    let creds: Vec<PasskeyCredential> = sqlx::query_as(
-        "SELECT id, subject_id, credential_id, passkey_json, created_at FROM passkey_credentials WHERE subject_id = $1"
-    )
-    .bind(subject.id)
-    .fetch_all(&state.db)
-    .await?;
-
+    let creds = find_passkeys_by_subject(&state.db, subject.id).await?;
     if creds.is_empty() {
         return Err(AppError::Unauthorized("No passkey registered".into()));
     }
@@ -164,7 +135,7 @@ pub async fn login_passkey_begin(
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    let wan = build_webauthn()?;
+    let wan = &state.webauthn;
     let (rcr, auth_state) = wan
         .start_passkey_authentication(&passkeys)
         .map_err(|e| AppError::Internal(e.to_string()))?;
@@ -172,14 +143,12 @@ pub async fn login_passkey_begin(
     let challenge_id = Uuid::new_v4().to_string();
     let state_json = serde_json::to_string(&auth_state).map_err(|e| AppError::Internal(e.to_string()))?;
     let mut redis = state.redis.clone();
-    redis::cmd("SET")
-        .arg(format!("passkey_auth:{}", challenge_id))
-        .arg(&state_json)
-        .arg("EX")
-        .arg(5 * 60)
-        .query_async::<()>(&mut redis)
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+    crate::auth::tokens::redis_set_ex(
+        &mut redis,
+        &format!("passkey_auth:{}", challenge_id),
+        &state_json,
+        5 * 60,
+    ).await?;
 
     let options = serde_json::to_value(&rcr).map_err(|e| AppError::Internal(e.to_string()))?;
     Ok(Json(PasskeyBeginResponse {
@@ -197,13 +166,10 @@ pub struct PasskeyFinishRequest {
 pub async fn login_passkey_finish(
     State(state): State<AppState>,
     Json(payload): Json<PasskeyFinishRequest>,
-) -> Result<Json<TokenPairResponse>, AppError> {
+) -> Result<Json<crate::auth::tokens::TokenPairResponse>, AppError> {
     let mut redis = state.redis.clone();
     let key = format!("passkey_auth:{}", payload.challenge_id);
-    let state_json: Option<String> = redis
-        .get(&key)
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+    let state_json: Option<String> = redis.get(&key).await?;
     let state_json = state_json.ok_or_else(|| AppError::Unauthorized("Challenge expired".into()))?;
     let auth_state: PasskeyAuthentication =
         serde_json::from_str(&state_json).map_err(|e| AppError::Internal(e.to_string()))?;
@@ -211,36 +177,18 @@ pub async fn login_passkey_finish(
     let cred: PublicKeyCredential =
         serde_json::from_value(payload.response).map_err(|e| AppError::BadRequest(e.to_string()))?;
 
-    let wan = build_webauthn()?;
+    let wan = &state.webauthn;
     wan.finish_passkey_authentication(&cred, &auth_state)
         .map_err(|e| AppError::Unauthorized(e.to_string()))?;
 
-    redis.del::<_, ()>(&key).await.map_err(|e| AppError::Internal(e.to_string()))?;
+    redis.del::<_, ()>(&key).await?;
 
-    // Need subject id from the auth_state/cred. Since webauthn-rs doesn't return it directly,
-    // we can look up by credential_id from the response.
     let credential_id = general_purpose::STANDARD.encode(cred.raw_id.as_ref());
-    let pk_cred: PasskeyCredential = sqlx::query_as(
-        "SELECT id, subject_id, credential_id, passkey_json, created_at FROM passkey_credentials WHERE credential_id = $1"
-    )
-    .bind(&credential_id)
-    .fetch_one(&state.db)
-    .await
-    .map_err(|_| AppError::Unauthorized("Credential not found".into()))?;
+    let pk_cred = find_passkey_by_credential_id(&state.db, &credential_id).await?;
+    let subject = find_subject_by_id(&state.db, pk_cred.subject_id)
+        .await
+        .map_err(|_| AppError::Unauthorized("Credential not found".into()))?;
 
-    let subject: Subject = sqlx::query_as(
-        "SELECT id, role, email, password_hash, totp_secret, created_at FROM subjects WHERE id = $1",
-    )
-    .bind(pk_cred.subject_id)
-    .fetch_one(&state.db)
-    .await?;
-
-    let access = issue_access_token(subject.id, subject.role)?;
-    let refresh = generate_refresh_token();
-    store_refresh_token(&mut redis, &refresh, subject.id).await?;
-
-    Ok(Json(TokenPairResponse {
-        access_token: access,
-        refresh_token: refresh,
-    }))
+    let tokens = issue_token_pair(&mut redis, subject.id, subject.role).await?;
+    Ok(Json(tokens))
 }

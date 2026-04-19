@@ -68,141 +68,134 @@
       requireAuth();
 
       let currentTotpEnabled = false;
-    let passkeys = [];
+      let passkeys = [];
 
-    async function loadStatus() {
-      // We don't have a dedicated /me endpoint; infer from settings actions or decode JWT
-      // For simplicity, try enable-totp (it fails if already enabled) to probe state.
-      // A cleaner way: we can track state after actions. On page load, attempt to enable and catch.
-      try {
-        await api("/api/account/2fa/enable-totp", { method: "POST" });
-        // Not enabled -> show setup UI ready
-        currentTotpEnabled = false;
-        updateTotpUI();
-      } catch (err) {
-        if (err.message && err.message.includes("already enabled")) {
-          currentTotpEnabled = true;
-        } else if (err.status === 400) {
-          // Likely already enabled or other issue
-          currentTotpEnabled = true;
-        } else {
+      async function loadStatus() {
+        try {
+          const me = await api("/api/account/me");
+          currentTotpEnabled = me.totp_enabled;
+        } catch (err) {
+          console.error("Failed to load status", err);
           currentTotpEnabled = false;
         }
         updateTotpUI();
       }
-    }
 
-    function updateTotpUI() {
-      document.getElementById("totpStatus").textContent = currentTotpEnabled ? "TOTP is enabled." : "TOTP is not enabled.";
-      document.getElementById("btnEnableTotp").style.display = currentTotpEnabled ? "none" : "inline-flex";
-      document.getElementById("btnDisableTotp").style.display = currentTotpEnabled ? "inline-flex" : "none";
-    }
-
-    document.getElementById("btnEnableTotp").addEventListener("click", async () => {
-      try {
-        const res = await api("/api/account/2fa/enable-totp", { method: "POST" });
-        document.getElementById("totpSetup").classList.remove("hidden");
-        document.getElementById("qrWrap").innerHTML = `<img src="data:image/svg+xml;base64,${res.qr_base64}" alt="TOTP QR Code">`;
-        document.getElementById("totpUri").textContent = res.uri || "";
-      } catch (err) {
-        showToast(err.message);
+      function updateTotpUI() {
+        document.getElementById("totpStatus").textContent = currentTotpEnabled ? "TOTP is enabled." : "TOTP is not enabled.";
+        document.getElementById("btnEnableTotp").style.display = currentTotpEnabled ? "none" : "inline-flex";
+        document.getElementById("btnDisableTotp").style.display = currentTotpEnabled ? "inline-flex" : "none";
       }
-    });
 
-    document.getElementById("btnVerifyTotp").addEventListener("click", async () => {
-      const code = document.getElementById("setupOtpCode").value.trim();
-      try {
-        await api("/api/account/2fa/verify-totp", {
-          method: "POST",
-          body: JSON.stringify({ code }),
-        });
-        showToast("TOTP enabled", "success");
-        currentTotpEnabled = true;
-        document.getElementById("totpSetup").classList.add("hidden");
-        updateTotpUI();
-      } catch (err) {
-        showToast(err.message);
-      }
-    });
-
-    document.getElementById("btnDisableTotp").addEventListener("click", async () => {
-      if (!confirm("Disable TOTP? Make sure you have another factor.")) return;
-      try {
-        await api("/api/account/2fa/disable-totp", { method: "POST" });
-        showToast("TOTP disabled", "success");
-        currentTotpEnabled = false;
-        updateTotpUI();
-      } catch (err) {
-        showToast(err.message);
-      }
-    });
-
-    // Passkeys
-    async function loadPasskeys() {
-      try {
-        const res = await api("/api/account/passkeys", { method: "GET" });
-        passkeys = res.passkeys || [];
-        const list = document.getElementById("passkeyList");
-        if (passkeys.length === 0) {
-          list.innerHTML = '<li style="color: var(--muted);">No passkeys registered.</li>';
-        } else {
-          list.innerHTML = passkeys.map(pk => `
-            <li style="display:flex; align-items:center; justify-content:space-between; gap:12px;">
-              <code style="font-size:12px; word-break:break-all;">${pk.credential_id}</code>
-              <button class="btn danger" style="padding:4px 10px; font-size:12px;" onclick="removePasskey('${pk.credential_id}')">Remove</button>
-            </li>
-          `).join("");
+      document.getElementById("btnEnableTotp").addEventListener("click", async () => {
+        try {
+          const res = await api("/api/account/2fa/enable-totp", { method: "POST" });
+          document.getElementById("totpSetup").classList.remove("hidden");
+          document.getElementById("qrWrap").innerHTML = `<img src="data:image/svg+xml;base64,${res.qr_base64}" alt="TOTP QR Code">`;
+          document.getElementById("totpUri").textContent = res.uri || "";
+        } catch (err) {
+          showToast(err.message);
         }
-      } catch (err) {
-        console.error("Failed to load passkeys", err);
-      }
-    }
+      });
 
-    async function removePasskey(credentialId) {
-      if (!confirm("Remove this passkey?")) return;
-      try {
-        await api("/api/account/2fa/remove-passkey", {
-          method: "POST",
-          body: JSON.stringify({ credential_id: credentialId }),
-        });
-        showToast("Passkey removed", "success");
-        loadPasskeys();
-      } catch (err) {
-        showToast(err.message);
-      }
-    }
+      document.getElementById("btnVerifyTotp").addEventListener("click", async () => {
+        const code = document.getElementById("setupOtpCode").value.trim();
+        try {
+          await api("/api/account/2fa/verify-totp", {
+            method: "POST",
+            body: JSON.stringify({ code }),
+          });
+          showToast("TOTP enabled", "success");
+          currentTotpEnabled = true;
+          document.getElementById("totpSetup").classList.add("hidden");
+          updateTotpUI();
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
 
-    document.getElementById("btnAddPasskey").addEventListener("click", async () => {
-      try {
-        const begin = await api("/api/account/2fa/register-passkey/begin", { method: "POST" });
-        const options = preformatMakeCredReq(begin.options.publicKey);
-        const cred = await navigator.credentials.create({ publicKey: options });
-        const response = publicKeyCredentialToJSON(cred);
-        await api("/api/account/2fa/register-passkey/finish", {
-          method: "POST",
-          body: JSON.stringify({ challenge_id: begin.challenge_id, response }),
-        });
-        showToast("Passkey registered", "success");
-        loadPasskeys();
-      } catch (err) {
-        showToast(err.message || "Passkey registration failed");
-      }
-    });
+      document.getElementById("btnDisableTotp").addEventListener("click", async () => {
+        if (!confirm("Disable TOTP? Make sure you have another factor.")) return;
+        try {
+          await api("/api/account/2fa/disable-totp", { method: "POST" });
+          showToast("TOTP disabled", "success");
+          currentTotpEnabled = false;
+          updateTotpUI();
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
 
-    document.getElementById("btnDeleteAccount").addEventListener("click", async () => {
-      if (!confirm("Delete your account permanently? This cannot be undone.")) return;
-      try {
-        await api("/api/account", { method: "DELETE" });
-        localStorage.removeItem("access_token");
-        localStorage.removeItem("refresh_token");
-        location.href = "index.html";
-      } catch (err) {
-        showToast(err.message);
+      // Passkeys
+      async function loadPasskeys() {
+        try {
+          const res = await api("/api/account/passkeys", { method: "GET" });
+          passkeys = res.passkeys || [];
+          const list = document.getElementById("passkeyList");
+          if (passkeys.length === 0) {
+            list.innerHTML = '<li style="color: var(--muted);">No passkeys registered.</li>';
+          } else {
+            list.innerHTML = passkeys.map(pk => `
+              <li style="display:flex; align-items:center; justify-content:space-between; gap:12px;">
+                <code style="font-size:12px; word-break:break-all;">${pk.credential_id}</code>
+                <button class="btn danger" style="padding:4px 10px; font-size:12px;" onclick="removePasskey('${pk.credential_id}')">Remove</button>
+              </li>
+            `).join("");
+          }
+        } catch (err) {
+          console.error("Failed to load passkeys", err);
+        }
       }
-    });
 
-    loadStatus();
-    loadPasskeys();
+      async function removePasskey(credentialId) {
+        if (!confirm("Remove this passkey?")) return;
+        try {
+          await api("/api/account/2fa/remove-passkey", {
+            method: "POST",
+            body: JSON.stringify({ credential_id: credentialId }),
+          });
+          showToast("Passkey removed", "success");
+          loadPasskeys();
+        } catch (err) {
+          showToast(err.message);
+        }
+      }
+
+      document.getElementById("btnAddPasskey").addEventListener("click", async () => {
+        if (!navigator.credentials) {
+          showToast("Passkeys are not supported in this browser");
+          return;
+        }
+        try {
+          const begin = await api("/api/account/2fa/register-passkey/begin", { method: "POST" });
+          const options = preformatMakeCredReq(begin.options.publicKey);
+          const cred = await navigator.credentials.create({ publicKey: options });
+          const response = publicKeyCredentialToJSON(cred);
+          await api("/api/account/2fa/register-passkey/finish", {
+            method: "POST",
+            body: JSON.stringify({ challenge_id: begin.challenge_id, response }),
+          });
+          showToast("Passkey registered", "success");
+          loadPasskeys();
+        } catch (err) {
+          showToast(err.message || "Passkey registration failed");
+        }
+      });
+
+      document.getElementById("btnDeleteAccount").addEventListener("click", async () => {
+        if (!confirm("Delete your account permanently? This cannot be undone.")) return;
+        try {
+          await api("/api/account", { method: "DELETE" });
+          localStorage.removeItem("access_token");
+          localStorage.removeItem("refresh_token");
+          location.href = "index.html";
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+
+      loadStatus();
+      loadPasskeys();
     });
   </script>
 </body>

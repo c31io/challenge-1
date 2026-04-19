@@ -24,6 +24,7 @@ use crate::routes::{
 pub struct AppState {
     pub db: sqlx::PgPool,
     pub redis: redis::aio::MultiplexedConnection,
+    pub webauthn: auth::passkey::WebAuthn,
 }
 
 #[tokio::main]
@@ -37,12 +38,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let redis_client = redis::Client::open(CONFIG.redis_url.clone())?;
     let redis = redis_client.get_multiplexed_async_connection().await?;
 
-    let _ = build_webauthn()?;
+    let webauthn = build_webauthn()?;
 
-    let state = AppState { db, redis };
+    let state = AppState { db, redis, webauthn };
 
+    let frontend_origin: axum::http::HeaderValue = CONFIG.frontend_origin.parse()
+        .expect("Invalid FRONTEND_ORIGIN");
     let cors = CorsLayer::new()
-        .allow_origin(Any)
+        .allow_origin(frontend_origin)
         .allow_methods(Any)
         .allow_headers(Any);
 
@@ -55,6 +58,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/2fa/register-passkey/finish", post(register_passkey_finish))
         .route("/2fa/remove-passkey", post(remove_passkey))
         .route("/passkeys", get(list_passkeys))
+        .route("/me", get(me))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     // Echo routes with role guards

@@ -18,6 +18,12 @@ pub struct Claims {
     pub token_type: String,
 }
 
+#[derive(Serialize)]
+pub struct TokenPairResponse {
+    pub access_token: String,
+    pub refresh_token: String,
+}
+
 pub fn issue_access_token(subject_id: Uuid, role: Role) -> Result<String, AppError> {
     let now = Utc::now();
     let exp = now + Duration::minutes(15);
@@ -55,16 +61,7 @@ pub async fn revoke_access_token(
     jti: &str,
     expiry_secs: usize,
 ) -> Result<(), AppError> {
-    let key = format!("revoked:{}", jti);
-    redis::cmd("SET")
-        .arg(&key)
-        .arg("1")
-        .arg("EX")
-        .arg(expiry_secs)
-        .query_async::<()>(redis)
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-    Ok(())
+    redis_set_ex(redis, &format!("revoked:{}", jti), "1", expiry_secs).await
 }
 
 pub async fn is_token_revoked(
@@ -72,7 +69,7 @@ pub async fn is_token_revoked(
     jti: &str,
 ) -> Result<bool, AppError> {
     let key = format!("revoked:{}", jti);
-    let exists: bool = redis.exists(&key).await.map_err(|e| AppError::Internal(e.to_string()))?;
+    let exists: bool = redis.exists(&key).await?;
     Ok(exists)
 }
 
@@ -86,15 +83,7 @@ pub async fn store_refresh_token(
     subject_id: Uuid,
 ) -> Result<(), AppError> {
     let key = format!("refresh:{}", token);
-    redis::cmd("SET")
-        .arg(&key)
-        .arg(subject_id.to_string())
-        .arg("EX")
-        .arg(7 * 24 * 60 * 60) // 7 days
-        .query_async::<()>(redis)
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-    Ok(())
+    redis_set_ex(redis, &key, &subject_id.to_string(), 7 * 24 * 60 * 60).await
 }
 
 pub async fn get_refresh_token_subject(
@@ -102,7 +91,7 @@ pub async fn get_refresh_token_subject(
     token: &str,
 ) -> Result<Option<Uuid>, AppError> {
     let key = format!("refresh:{}", token);
-    let val: Option<String> = redis.get(&key).await.map_err(|e| AppError::Internal(e.to_string()))?;
+    let val: Option<String> = redis.get(&key).await?;
     match val {
         Some(s) => Ok(Some(Uuid::parse_str(&s).map_err(|e| AppError::Internal(e.to_string()))?)),
         None => Ok(None),
@@ -114,7 +103,7 @@ pub async fn delete_refresh_token(
     token: &str,
 ) -> Result<(), AppError> {
     let key = format!("refresh:{}", token);
-    redis.del::<_, ()>(&key).await.map_err(|e| AppError::Internal(e.to_string()))?;
+    redis.del::<_, ()>(&key).await?;
     Ok(())
 }
 
@@ -129,15 +118,7 @@ pub async fn store_mfa_token(
     subject_id: Uuid,
 ) -> Result<(), AppError> {
     let key = format!("mfa:{}", token);
-    redis::cmd("SET")
-        .arg(&key)
-        .arg(subject_id.to_string())
-        .arg("EX")
-        .arg(5 * 60) // 5 minutes
-        .query_async::<()>(redis)
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-    Ok(())
+    redis_set_ex(redis, &key, &subject_id.to_string(), 5 * 60).await
 }
 
 pub async fn get_mfa_token_subject(
@@ -145,7 +126,7 @@ pub async fn get_mfa_token_subject(
     token: &str,
 ) -> Result<Option<Uuid>, AppError> {
     let key = format!("mfa:{}", token);
-    let val: Option<String> = redis.get(&key).await.map_err(|e| AppError::Internal(e.to_string()))?;
+    let val: Option<String> = redis.get(&key).await?;
     match val {
         Some(s) => Ok(Some(Uuid::parse_str(&s).map_err(|e| AppError::Internal(e.to_string()))?)),
         None => Ok(None),
@@ -157,6 +138,36 @@ pub async fn delete_mfa_token(
     token: &str,
 ) -> Result<(), AppError> {
     let key = format!("mfa:{}", token);
-    redis.del::<_, ()>(&key).await.map_err(|e| AppError::Internal(e.to_string()))?;
+    redis.del::<_, ()>(&key).await?;
+    Ok(())
+}
+
+pub async fn issue_token_pair(
+    redis: &mut redis::aio::MultiplexedConnection,
+    subject_id: Uuid,
+    role: Role,
+) -> Result<TokenPairResponse, AppError> {
+    let access = issue_access_token(subject_id, role)?;
+    let refresh = generate_refresh_token();
+    store_refresh_token(redis, &refresh, subject_id).await?;
+    Ok(TokenPairResponse {
+        access_token: access,
+        refresh_token: refresh,
+    })
+}
+
+pub async fn redis_set_ex(
+    redis: &mut redis::aio::MultiplexedConnection,
+    key: &str,
+    value: &str,
+    expiry_secs: usize,
+) -> Result<(), AppError> {
+    redis::cmd("SET")
+        .arg(key)
+        .arg(value)
+        .arg("EX")
+        .arg(expiry_secs)
+        .query_async::<()>(redis)
+        .await?;
     Ok(())
 }

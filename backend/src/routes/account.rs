@@ -1,5 +1,4 @@
 use axum::{extract::Extension, extract::State, Json};
-use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use webauthn_rs::prelude::*;
@@ -7,16 +6,47 @@ use webauthn_rs::prelude::*;
 use crate::auth::{
     middleware::AuthContext,
     otp::{build_totp, generate_totp_secret, qr_code_base64, verify_totp},
-    passkey::build_webauthn,
-    tokens::{
-        delete_refresh_token, generate_refresh_token, get_refresh_token_subject, issue_access_token,
-        store_refresh_token,
-    },
+    tokens::redis_set_ex,
 };
-use crate::db::models::{PasskeyCredential, Role, Subject};
+use redis::AsyncCommands;
+use crate::db::{count_passkeys, find_subject_by_id};
+use crate::db::models::Subject;
 use crate::error::AppError;
+use crate::routes::MessageResponse;
 use crate::AppState;
 use base64::{Engine as _, engine::general_purpose};
+
+fn count_factors(subject: &Subject, passkey_count: i64) -> u8 {
+    let has_password = subject.password_hash.is_some() as u8;
+    let has_totp = subject.totp_secret.is_some() as u8;
+    let has_passkey = (passkey_count > 0) as u8;
+    has_password + has_totp + has_passkey
+}
+
+#[derive(Serialize)]
+pub struct MeResponse {
+    pub id: String,
+    pub email: String,
+    pub role: String,
+    pub totp_enabled: bool,
+    pub passkey_count: i64,
+}
+
+pub async fn me(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<AuthContext>,
+) -> Result<Json<MeResponse>, AppError> {
+    let subject = find_subject_by_id(&state.db, ctx.subject_id).await?;
+    let passkey_count = count_passkeys(&state.db, ctx.subject_id).await?;
+
+    Ok(Json(MeResponse {
+        id: subject.id.to_string(),
+        email: subject.email,
+        role: subject.role.as_str().to_string(),
+        totp_enabled: subject.totp_secret.is_some(),
+        passkey_count,
+    }))
+}
 
 // Enable TOTP
 #[derive(Serialize)]
@@ -30,12 +60,7 @@ pub async fn enable_totp(
     State(state): State<AppState>,
     Extension(ctx): Extension<AuthContext>,
 ) -> Result<Json<EnableTotpResponse>, AppError> {
-    let subject: Subject = sqlx::query_as(
-        "SELECT id, role, email, password_hash, totp_secret, created_at FROM subjects WHERE id = $1",
-    )
-    .bind(ctx.subject_id)
-    .fetch_one(&state.db)
-    .await?;
+    let subject = find_subject_by_id(&state.db, ctx.subject_id).await?;
 
     if subject.totp_secret.is_some() {
         return Err(AppError::BadRequest("TOTP already enabled".into()));
@@ -46,16 +71,13 @@ pub async fn enable_totp(
     let uri = totp.get_url();
     let qr = qr_code_base64(&totp)?;
 
-    // Store pending secret in redis until verified
     let mut redis = state.redis.clone();
-    redis::cmd("SET")
-        .arg(format!("totp_pending:{}", ctx.subject_id))
-        .arg(&secret)
-        .arg("EX")
-        .arg(10 * 60)
-        .query_async::<()>(&mut redis)
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+    redis_set_ex(
+        &mut redis,
+        &format!("totp_pending:{}", ctx.subject_id),
+        &secret,
+        10 * 60,
+    ).await?;
 
     Ok(Json(EnableTotpResponse {
         secret,
@@ -69,22 +91,14 @@ pub struct VerifyTotpRequest {
     pub code: String,
 }
 
-#[derive(Serialize)]
-pub struct VerifyTotpResponse {
-    pub message: String,
-}
-
 pub async fn verify_totp_endpoint(
     State(state): State<AppState>,
     Extension(ctx): Extension<AuthContext>,
     Json(payload): Json<VerifyTotpRequest>,
-) -> Result<Json<VerifyTotpResponse>, AppError> {
+) -> Result<Json<MessageResponse>, AppError> {
     let mut redis = state.redis.clone();
     let key = format!("totp_pending:{}", ctx.subject_id);
-    let secret: Option<String> = redis
-        .get(&key)
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+    let secret: Option<String> = redis.get(&key).await?;
     let secret = secret.ok_or_else(|| AppError::BadRequest("TOTP setup expired".into()))?;
 
     if !verify_totp(&secret, &payload.code)? {
@@ -97,50 +111,31 @@ pub async fn verify_totp_endpoint(
         .execute(&state.db)
         .await?;
 
-    redis.del::<_, ()>(&key).await.map_err(|e| AppError::Internal(e.to_string()))?;
+    redis.del::<_, ()>(&key).await?;
 
-    Ok(Json(VerifyTotpResponse {
+    Ok(Json(MessageResponse {
         message: "TOTP enabled successfully".into(),
     }))
-}
-
-#[derive(Serialize)]
-pub struct DisableTotpResponse {
-    pub message: String,
 }
 
 pub async fn disable_totp(
     State(state): State<AppState>,
     Extension(ctx): Extension<AuthContext>,
-) -> Result<Json<DisableTotpResponse>, AppError> {
-    let subject: Subject = sqlx::query_as(
-        "SELECT id, role, email, password_hash, totp_secret, created_at FROM subjects WHERE id = $1",
-    )
-    .bind(ctx.subject_id)
-    .fetch_one(&state.db)
-    .await?;
+) -> Result<Json<MessageResponse>, AppError> {
+    let subject = find_subject_by_id(&state.db, ctx.subject_id).await?;
+    let passkey_count = count_passkeys(&state.db, ctx.subject_id).await?;
 
-    let passkey_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM passkey_credentials WHERE subject_id = $1",
-    )
-    .bind(ctx.subject_id)
-    .fetch_one(&state.db)
-    .await?;
-
-    // Must retain at least 2 factors or passkey
-    let has_password = subject.password_hash.is_some();
-    let has_passkey = passkey_count > 0;
-    let has_totp = subject.totp_secret.is_some();
-
-    let factor_count = (has_password as u8) + (has_totp as u8) + (has_passkey as u8);
-    if factor_count < 2 {
+    let factors = count_factors(&subject, passkey_count);
+    if factors < 2 {
         return Err(AppError::BadRequest(
             "Cannot disable TOTP: at least 2 factors required".into(),
         ));
     }
-    // If disabling totp and only password remains (no passkey), that's 1 factor -> not allowed
-    if has_totp && !has_passkey && factor_count == 2 {
-        // This means password + totp -> removing totp leaves only password
+
+    let has_totp = subject.totp_secret.is_some();
+    let has_passkey = passkey_count > 0;
+
+    if has_totp && !has_passkey && factors == 2 {
         return Err(AppError::BadRequest(
             "Cannot disable TOTP: you would be left with only a password. Add a passkey first.".into(),
         ));
@@ -151,7 +146,7 @@ pub async fn disable_totp(
         .execute(&state.db)
         .await?;
 
-    Ok(Json(DisableTotpResponse {
+    Ok(Json(MessageResponse {
         message: "TOTP disabled".into(),
     }))
 }
@@ -167,18 +162,12 @@ pub async fn register_passkey_begin(
     State(state): State<AppState>,
     Extension(ctx): Extension<AuthContext>,
 ) -> Result<Json<PasskeyRegisterBeginResponse>, AppError> {
-    let subject: Subject = sqlx::query_as(
-        "SELECT id, role, email, password_hash, totp_secret, created_at FROM subjects WHERE id = $1",
-    )
-    .bind(ctx.subject_id)
-    .fetch_one(&state.db)
-    .await?;
+    let subject = find_subject_by_id(&state.db, ctx.subject_id).await?;
 
-    let wan = build_webauthn()?;
-    let user_id = Uuid::new_v4();
+    let wan = &state.webauthn;
     let (ccr, reg_state) = wan
         .start_passkey_registration(
-            user_id,
+            ctx.subject_id,
             &subject.email,
             &subject.email,
             None,
@@ -186,27 +175,21 @@ pub async fn register_passkey_begin(
         .map_err(|e| AppError::Internal(e.to_string()))?;
 
     let challenge_id = Uuid::new_v4().to_string();
-    let state_json =
-        serde_json::to_string(&reg_state).map_err(|e| AppError::Internal(e.to_string()))?;
+    let state_json = serde_json::to_string(&reg_state).map_err(|e| AppError::Internal(e.to_string()))?;
     let mut redis = state.redis.clone();
-    redis::cmd("SET")
-        .arg(format!("passkey_reg:{}", challenge_id))
-        .arg(&state_json)
-        .arg("EX")
-        .arg(5 * 60)
-        .query_async::<()>(&mut redis)
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+    redis_set_ex(
+        &mut redis,
+        &format!("passkey_reg:{}", challenge_id),
+        &state_json,
+        5 * 60,
+    ).await?;
 
-    // Also store mapping challenge_id -> subject_id and user_id for finish
-    redis::cmd("SET")
-        .arg(format!("passkey_reg_user:{}", challenge_id))
-        .arg(general_purpose::STANDARD.encode(user_id.as_bytes()))
-        .arg("EX")
-        .arg(5 * 60)
-        .query_async::<()>(&mut redis)
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+    redis_set_ex(
+        &mut redis,
+        &format!("passkey_reg_user:{}", challenge_id),
+        &general_purpose::STANDARD.encode(ctx.subject_id.as_bytes()),
+        5 * 60,
+    ).await?;
 
     let options = serde_json::to_value(&ccr).map_err(|e| AppError::Internal(e.to_string()))?;
     Ok(Json(PasskeyRegisterBeginResponse {
@@ -221,22 +204,14 @@ pub struct PasskeyRegisterFinishRequest {
     pub response: serde_json::Value,
 }
 
-#[derive(Serialize)]
-pub struct PasskeyRegisterFinishResponse {
-    pub message: String,
-}
-
 pub async fn register_passkey_finish(
     State(state): State<AppState>,
     Extension(ctx): Extension<AuthContext>,
     Json(payload): Json<PasskeyRegisterFinishRequest>,
-) -> Result<Json<PasskeyRegisterFinishResponse>, AppError> {
+) -> Result<Json<MessageResponse>, AppError> {
     let mut redis = state.redis.clone();
     let key = format!("passkey_reg:{}", payload.challenge_id);
-    let state_json: Option<String> = redis
-        .get(&key)
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+    let state_json: Option<String> = redis.get(&key).await?;
     let state_json = state_json.ok_or_else(|| AppError::BadRequest("Challenge expired".into()))?;
     let reg_state: PasskeyRegistration =
         serde_json::from_str(&state_json).map_err(|e| AppError::Internal(e.to_string()))?;
@@ -244,14 +219,13 @@ pub async fn register_passkey_finish(
     let response: RegisterPublicKeyCredential =
         serde_json::from_value(payload.response).map_err(|e| AppError::BadRequest(e.to_string()))?;
 
-    let wan = build_webauthn()?;
+    let wan = &state.webauthn;
     let passkey = wan
         .finish_passkey_registration(&response, &reg_state)
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
 
     let credential_id = general_purpose::STANDARD.encode(response.raw_id.as_ref());
-    let passkey_json =
-        serde_json::to_string(&passkey).map_err(|e| AppError::Internal(e.to_string()))?;
+    let passkey_json = serde_json::to_string(&passkey).map_err(|e| AppError::Internal(e.to_string()))?;
 
     sqlx::query(
         "INSERT INTO passkey_credentials (subject_id, credential_id, passkey_json) VALUES ($1, $2, $3)",
@@ -262,13 +236,10 @@ pub async fn register_passkey_finish(
     .execute(&state.db)
     .await?;
 
-    redis.del::<_, ()>(&key).await.map_err(|e| AppError::Internal(e.to_string()))?;
-    redis
-        .del::<_, ()>(format!("passkey_reg_user:{}", payload.challenge_id))
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+    redis.del::<_, ()>(&key).await?;
+    redis.del::<_, ()>(format!("passkey_reg_user:{}", payload.challenge_id)).await?;
 
-    Ok(Json(PasskeyRegisterFinishResponse {
+    Ok(Json(MessageResponse {
         message: "Passkey registered successfully".into(),
     }))
 }
@@ -278,38 +249,17 @@ pub struct RemovePasskeyRequest {
     pub credential_id: String,
 }
 
-#[derive(Serialize)]
-pub struct RemovePasskeyResponse {
-    pub message: String,
-}
-
 pub async fn remove_passkey(
     State(state): State<AppState>,
     Extension(ctx): Extension<AuthContext>,
     Json(payload): Json<RemovePasskeyRequest>,
-) -> Result<Json<RemovePasskeyResponse>, AppError> {
-    let subject: Subject = sqlx::query_as(
-        "SELECT id, role, email, password_hash, totp_secret, created_at FROM subjects WHERE id = $1",
-    )
-    .bind(ctx.subject_id)
-    .fetch_one(&state.db)
-    .await?;
-
-    let passkey_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM passkey_credentials WHERE subject_id = $1",
-    )
-    .bind(ctx.subject_id)
-    .fetch_one(&state.db)
-    .await?;
+) -> Result<Json<MessageResponse>, AppError> {
+    let subject = find_subject_by_id(&state.db, ctx.subject_id).await?;
+    let passkey_count = count_passkeys(&state.db, ctx.subject_id).await?;
 
     let has_password = subject.password_hash.is_some();
     let has_totp = subject.totp_secret.is_some();
 
-    // Removing last passkey when only passkey existed would leave 0 factors.
-    // Must have at least 2 factors total, or passkey must remain if it's the only factor.
-    // Actually rule: at least 2 entries except for passkey.
-    // If user has password + totp, removing passkey is fine (still 2 factors).
-    // If user has only passkey (no password, no totp), that's okay per rule, but removing it would leave 0.
     if passkey_count <= 1 && !has_password && !has_totp {
         return Err(AppError::BadRequest(
             "Cannot remove last passkey without alternative credentials".into(),
@@ -324,7 +274,7 @@ pub async fn remove_passkey(
     .execute(&state.db)
     .await?;
 
-    Ok(Json(RemovePasskeyResponse {
+    Ok(Json(MessageResponse {
         message: "Passkey removed".into(),
     }))
 }
@@ -359,22 +309,24 @@ pub async fn list_passkeys(
     Ok(Json(ListPasskeysResponse { passkeys }))
 }
 
-// Delete account
-#[derive(Serialize)]
-pub struct DeleteAccountResponse {
-    pub message: String,
-}
-
 pub async fn delete_account(
     State(state): State<AppState>,
     Extension(ctx): Extension<AuthContext>,
-) -> Result<Json<DeleteAccountResponse>, AppError> {
+) -> Result<Json<MessageResponse>, AppError> {
+    // Revoke current access token
+    let mut redis = state.redis.clone();
+    let now = chrono::Utc::now().timestamp() as usize;
+    let ttl = ctx.exp.saturating_sub(now);
+    if ttl > 0 {
+        crate::auth::tokens::revoke_access_token(&mut redis, &ctx.jti, ttl).await?;
+    }
+
     sqlx::query("DELETE FROM subjects WHERE id = $1")
         .bind(ctx.subject_id)
         .execute(&state.db)
         .await?;
 
-    Ok(Json(DeleteAccountResponse {
+    Ok(Json(MessageResponse {
         message: "Account deleted".into(),
     }))
 }

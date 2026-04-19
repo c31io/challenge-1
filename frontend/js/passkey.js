@@ -43,7 +43,7 @@ function preformatGetAssertReq(options) {
 
 function publicKeyCredentialToJSON(pkCred) {
   if (pkCred == null) return pkCred;
-  if (pkCred instanceof Array) return pkCred.map(publicKeyCredentialToJSON);
+  if (Array.isArray(pkCred)) return pkCred.map(publicKeyCredentialToJSON);
   if (pkCred instanceof ArrayBuffer) return bufferToBase64url(pkCred);
   if (pkCred instanceof Object) {
     const obj = {};

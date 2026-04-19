@@ -67,100 +67,102 @@
   <script>
     document.addEventListener('DOMContentLoaded', function() {
       requireGuest();
-      const params = new URLSearchParams(location.search);
-      const presetRole = params.get("role");
 
-    let mfaToken = null;
+      let mfaToken = null;
 
-    const tabPassword = document.getElementById("tabPassword");
-    const tabPasskey = document.getElementById("tabPasskey");
-    const passwordForm = document.getElementById("passwordForm");
-    const otpForm = document.getElementById("otpForm");
-    const passkeySection = document.getElementById("passkeySection");
+      const tabPassword = document.getElementById("tabPassword");
+      const tabPasskey = document.getElementById("tabPasskey");
+      const passwordForm = document.getElementById("passwordForm");
+      const otpForm = document.getElementById("otpForm");
+      const passkeySection = document.getElementById("passkeySection");
 
-    function showPassword() {
-      tabPassword.classList.add("active");
-      tabPasskey.classList.remove("active");
-      passwordForm.classList.remove("hidden");
-      otpForm.classList.add("hidden");
-      passkeySection.classList.add("hidden");
-    }
-    function showPasskey() {
-      tabPasskey.classList.add("active");
-      tabPassword.classList.remove("active");
-      passwordForm.classList.add("hidden");
-      otpForm.classList.add("hidden");
-      passkeySection.classList.remove("hidden");
-    }
+      function showPassword() {
+        tabPassword.classList.add("active");
+        tabPasskey.classList.remove("active");
+        passwordForm.classList.remove("hidden");
+        otpForm.classList.add("hidden");
+        passkeySection.classList.add("hidden");
+      }
+      function showPasskey() {
+        tabPasskey.classList.add("active");
+        tabPassword.classList.remove("active");
+        passwordForm.classList.add("hidden");
+        otpForm.classList.add("hidden");
+        passkeySection.classList.remove("hidden");
+      }
 
-    tabPassword.addEventListener("click", showPassword);
-    tabPasskey.addEventListener("click", showPasskey);
+      tabPassword.addEventListener("click", showPassword);
+      tabPasskey.addEventListener("click", showPasskey);
 
-    passwordForm.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const email = document.getElementById("email").value.trim();
-      const password = document.getElementById("password").value;
-      try {
-        const res = await api("/api/login/password", {
-          method: "POST",
-          body: JSON.stringify({ email, password }),
-        });
-        if (res.mfa_required && res.mfa_token) {
-          mfaToken = res.mfa_token;
-          passwordForm.classList.add("hidden");
-          otpForm.classList.remove("hidden");
-          setTimeout(() => document.getElementById("otpCode").focus(), 50);
-        } else if (res.access_token) {
+      passwordForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const email = document.getElementById("email").value.trim();
+        const password = document.getElementById("password").value;
+        try {
+          const res = await api("/api/login/password", {
+            method: "POST",
+            body: JSON.stringify({ email, password }),
+          });
+          if (res.mfa_required && res.mfa_token) {
+            mfaToken = res.mfa_token;
+            passwordForm.classList.add("hidden");
+            otpForm.classList.remove("hidden");
+            setTimeout(() => document.getElementById("otpCode").focus(), 50);
+          } else if (res.access_token) {
+            localStorage.setItem("access_token", res.access_token);
+            localStorage.setItem("refresh_token", res.refresh_token);
+            location.href = "app.html";
+          }
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+
+      otpForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const code = document.getElementById("otpCode").value.trim();
+        try {
+          const res = await api("/api/login/otp", {
+            method: "POST",
+            body: JSON.stringify({ mfa_token: mfaToken, code }),
+          });
           localStorage.setItem("access_token", res.access_token);
           localStorage.setItem("refresh_token", res.refresh_token);
           location.href = "app.html";
+        } catch (err) {
+          showToast(err.message);
         }
-      } catch (err) {
-        showToast(err.message);
-      }
-    });
+      });
 
-    otpForm.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const code = document.getElementById("otpCode").value.trim();
-      try {
-        const res = await api("/api/login/otp", {
-          method: "POST",
-          body: JSON.stringify({ mfa_token: mfaToken, code }),
-        });
-        localStorage.setItem("access_token", res.access_token);
-        localStorage.setItem("refresh_token", res.refresh_token);
-        location.href = "app.html";
-      } catch (err) {
-        showToast(err.message);
-      }
-    });
-
-    document.getElementById("btnPasskey").addEventListener("click", async () => {
-      const email = document.getElementById("pkEmail").value.trim();
-      if (!email) {
-        showToast("Please enter your email");
-        return;
-      }
-      try {
-        const begin = await api("/api/login/passkey/begin", {
-          method: "POST",
-          body: JSON.stringify({ email }),
-        });
-        const options = preformatGetAssertReq(begin.options.publicKey);
-        const cred = await navigator.credentials.get({ publicKey: options });
-        const response = publicKeyCredentialToJSON(cred);
-        const finish = await api("/api/login/passkey/finish", {
-          method: "POST",
-          body: JSON.stringify({ challenge_id: begin.challenge_id, response }),
-        });
-        localStorage.setItem("access_token", finish.access_token);
-        localStorage.setItem("refresh_token", finish.refresh_token);
-        location.href = "app.html";
-      } catch (err) {
-        showToast(err.message || "Passkey authentication failed");
-      }
-    });
+      document.getElementById("btnPasskey").addEventListener("click", async () => {
+        if (!navigator.credentials) {
+          showToast("Passkeys are not supported in this browser");
+          return;
+        }
+        const email = document.getElementById("pkEmail").value.trim();
+        if (!email) {
+          showToast("Please enter your email");
+          return;
+        }
+        try {
+          const begin = await api("/api/login/passkey/begin", {
+            method: "POST",
+            body: JSON.stringify({ email }),
+          });
+          const options = preformatGetAssertReq(begin.options.publicKey);
+          const cred = await navigator.credentials.get({ publicKey: options });
+          const response = publicKeyCredentialToJSON(cred);
+          const finish = await api("/api/login/passkey/finish", {
+            method: "POST",
+            body: JSON.stringify({ challenge_id: begin.challenge_id, response }),
+          });
+          localStorage.setItem("access_token", finish.access_token);
+          localStorage.setItem("refresh_token", finish.refresh_token);
+          location.href = "app.html";
+        } catch (err) {
+          showToast(err.message || "Passkey authentication failed");
+        }
+      });
     });
   </script>
 </body>
